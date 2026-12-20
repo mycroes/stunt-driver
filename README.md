@@ -1,4 +1,4 @@
-# Stunt Racer
+# Stunt Driver
 
 A 3D arcade stunt driving game that runs in the browser as a single HTML file (Three.js from a CDN, sound synthesized with Web Audio, no assets).
 
