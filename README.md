@@ -6,7 +6,9 @@ Drive around a walled stunt arena with kickers, a gap jump, a mega ramp, a half-
 
 ## Play
 
-Open `index.html` in a modern browser (an internet connection is needed to load Three.js).
+Play it online at **[mycroes.nl/stunt-driver](https://mycroes.nl/stunt-driver)**.
+
+To run it locally, open `index.html` in a modern browser (an internet connection is needed to load Three.js and cannon-es).
 
 ## Controls
 
