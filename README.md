@@ -1,8 +1,8 @@
 # Stunt Driver
 
-A 3D arcade stunt driving game that runs in the browser as a single HTML file (Three.js from a CDN, sound synthesized with Web Audio, no assets).
+A 3D arcade stunt driving game that runs in the browser as a single HTML file (Three.js and the cannon-es physics engine from a CDN, sound synthesized with Web Audio, no assets).
 
-Drive around a walled stunt arena with kickers, a gap jump, a mega ramp, a half-pipe, rolling hills and boost pads. Pull off flips, spins and barrel rolls, chain them into combos, complete challenges, fly through golden rings, and spend the credits you earn on new cars in the garage.
+Drive around a walled stunt arena with kickers, a gap jump, a mega ramp, a half-pipe, a loop, rolling hills and boost pads. The car is a physics body with per-wheel suspension, so it rolls, pitches, bounces and tumbles for real. Pull off flips, spins and barrel rolls, chain them into combos, smash cones, crates, barrels and bowling pins, complete challenges, fly through golden rings, and spend the credits you earn on new cars in the garage.
 
 ## Play
 

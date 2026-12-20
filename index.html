@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <title>Stunt Driver</title>
-<meta name="claude:search" content="A 3D arcade stunt driving game in the browser. Drive a car around a walled stunt arena with ramps, a mega ramp, a gap jump, a half-pipe and boost pads, pulling off flips, spins and barrel rolls for points. Complete challenges, fly through golden rings and spend credits on new cars in a garage. Similar to stunt racing and trick driving games.">
+<meta name="claude:search" content="A 3D arcade stunt driving game in the browser with real vehicle physics and suspension. Drive around a walled stunt arena with ramps, a mega ramp, a gap jump, a half-pipe, a loop and boost pads, pulling off flips, spins and barrel rolls, and smash cones, crates, barrels and bowling pins. Complete challenges, fly through golden rings and spend credits on new cars in a garage. Similar to stunt racing and trick driving games.">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
   html,body{margin:0;height:100%;overflow:hidden;background:#000;font-family:system-ui,"Segoe UI",sans-serif;color:#fff;user-select:none}
@@ -54,7 +54,10 @@
   .ghelp{text-align:center;font-size:12px;opacity:.6}
 </style>
 <script type="importmap">
-{ "imports": { "three": "https://unpkg.com/three@0.160.0/build/three.module.js" } }
+{ "imports": {
+  "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+  "cannon-es": "https://unpkg.com/cannon-es@0.20.0/dist/cannon-es.js"
+} }
 </script>
 </head>
 <body>
@@ -72,6 +75,7 @@
 
 <script type="module">
 import * as THREE from 'three';
+import * as CANNON from 'cannon-es';
 
 // storage can be unavailable (sandboxed frames, private mode): never let it break the game
 const store = { get(k) { try { return localStorage.getItem(k); } catch { return null; } }, set(k, v) { try { localStorage.setItem(k, v); } catch {} } };
@@ -329,6 +333,115 @@ const rings = RING_DEFS.map(([x, y, z, axis, R]) => {
   return { c: mesh.position, n, R, mesh, done: false };
 });
 
+// ================= physics world (cannon-es) =================
+const world = new CANNON.World({ gravity: new CANNON.Vec3(0, -G, 0) });
+world.broadphase = new CANNON.SAPBroadphase(world);
+world.allowSleep = true;
+world.solver.iterations = 10;
+const V3 = (x = 0, y = 0, z = 0) => new CANNON.Vec3(x, y, z);
+const UP = V3(0, 1, 0), FWD = V3(0, 0, 1), RIGHT = V3(1, 0, 0);
+const matGround = new CANNON.Material('ground'), matCar = new CANNON.Material('car'), matProp = new CANNON.Material('prop');
+world.addContactMaterial(new CANNON.ContactMaterial(matCar, matGround, { friction: 0.15, restitution: 0.05 }));
+world.addContactMaterial(new CANNON.ContactMaterial(matProp, matGround, { friction: 0.5, restitution: 0.25 }));
+world.addContactMaterial(new CANNON.ContactMaterial(matCar, matProp, { friction: 0.3, restitution: 0.3 }));
+world.addContactMaterial(new CANNON.ContactMaterial(matProp, matProp, { friction: 0.4, restitution: 0.2 }));
+
+{ // ground plane
+  const b = new CANNON.Body({ mass: 0, material: matGround });
+  b.addShape(new CANNON.Plane()); b.quaternion.setFromEuler(-Math.PI / 2, 0, 0); world.addBody(b);
+}
+for (const [x, z, hx, hz] of [[0, ARENA + 1, ARENA + 2, 1], [0, -ARENA - 1, ARENA + 2, 1], [ARENA + 1, 0, 1, ARENA + 2], [-ARENA - 1, 0, 1, ARENA + 2]]) {
+  const b = new CANNON.Body({ mass: 0, material: matGround, position: V3(x, 1.5, z) });
+  b.addShape(new CANNON.Box(V3(hx, 1.5, hz))); world.addBody(b);
+}
+// every ramp profile segment becomes a solid convex prism (sides and faces included), reaching 1 m below ground
+function prism(hw, u0, h0, u1, h1) {
+  const b = -1;
+  const vertices = [V3(-hw, b, u0), V3(hw, b, u0), V3(hw, h0, u0), V3(-hw, h0, u0), V3(-hw, b, u1), V3(hw, b, u1), V3(hw, h1, u1), V3(-hw, h1, u1)];
+  const faces = [[0, 3, 2, 1], [4, 5, 6, 7], [3, 7, 6, 2], [0, 1, 5, 4], [0, 4, 7, 3], [1, 2, 6, 5]];
+  return new CANNON.ConvexPolyhedron({ vertices, faces });
+}
+for (const f of features) {
+  const b = new CANNON.Body({ mass: 0, material: matGround, position: V3(f.x, 0, f.z) });
+  b.quaternion.setFromEuler(0, f.a, 0);
+  for (let i = 0; i < f.pts.length - 1; i++) {
+    const [u0, h0] = f.pts[i], [u1, h1] = f.pts[i + 1];
+    if (u1 - u0 > 1e-3) b.addShape(prism(f.w / 2, u0, Math.max(h0, 0.02), u1, Math.max(h1, 0.02)));
+  }
+  b.feature = f; world.addBody(b);
+}
+{ // rolling hills as a height field (local XY plane, rotated so heights point up).
+  // Kept SQUARE: cannon-es' ray-vs-heightfield test clamps both axes to the first axis' size, so on a
+  // non-square field the wheel rays miss most of it and the car sinks onto its belly.
+  const N = Math.max(HILLS.x1 - HILLS.x0, HILLS.z1 - HILLS.z0), data = [];
+  for (let i = 0; i <= N; i++) { const row = []; for (let j = 0; j <= N; j++) row.push(hillHeight(HILLS.x0 + i, HILLS.z1 - j)); data.push(row); }
+  const b = new CANNON.Body({ mass: 0, material: matGround });
+  b.addShape(new CANNON.Heightfield(data, { elementSize: 1 }));
+  b.quaternion.setFromEuler(-Math.PI / 2, 0, 0); b.position.set(HILLS.x0, 0, HILLS.z1);
+  world.addBody(b);
+}
+
+// ---- the loop: slabs around a vertical circle, shifted sideways as they go so the exit clears the entry ----
+const LOOP = { x: 150, z: -120, R: 10, w: 6, n: 56, shift: 8 };
+{
+  const seg = 2 * Math.PI * LOOP.R / LOOP.n * 1.08, t = 0.3;
+  const body = new CANNON.Body({ mass: 0, material: matGround });
+  const geo = new THREE.BoxGeometry(LOOP.w, t * 2, seg);
+  const mats = [new THREE.MeshStandardMaterial({ color: 0xff3d7f, roughness: 0.5 }), new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.5 })];
+  for (let i = 0; i < LOOP.n; i++) {
+    const th = (i + 0.5) / LOOP.n * Math.PI * 2;
+    const x = LOOP.x + th / (Math.PI * 2) * LOOP.shift;
+    const cy = LOOP.R - LOOP.R * Math.cos(th) - Math.cos(th) * t, cz = LOOP.z + LOOP.R * Math.sin(th) + Math.sin(th) * t;
+    const q = new CANNON.Quaternion(); q.setFromEuler(-th, 0, 0);
+    body.addShape(new CANNON.Box(V3(LOOP.w / 2, t, seg / 2)), V3(x, cy, cz), q);
+    const m = new THREE.Mesh(geo, mats[Math.floor(i / 4) % 2]);
+    m.position.set(x, cy, cz); m.rotation.x = -th; m.castShadow = m.receiveShadow = true; scene.add(m);
+  }
+  world.addBody(body);
+}
+
+// ---- props: things to smash ----
+const props = [];
+const propKinds = (() => {
+  const c = document.createElement('canvas'); c.width = c.height = 64;
+  const g = c.getContext('2d'); g.fillStyle = '#b07a3c'; g.fillRect(0, 0, 64, 64);
+  g.strokeStyle = '#7a4f22'; g.lineWidth = 6; g.strokeRect(3, 3, 58, 58); g.beginPath(); g.moveTo(3, 3); g.lineTo(61, 61); g.stroke();
+  const wood = new THREE.CanvasTexture(c); wood.colorSpace = THREE.SRGBColorSpace;
+  return {
+    cone: { mass: 3, shape: () => new CANNON.Cylinder(0.06, 0.35, 0.9, 10), geo: new THREE.CylinderGeometry(0.06, 0.35, 0.9, 10), mat: new THREE.MeshStandardMaterial({ color: 0xff6a00 }), hy: 0.45 },
+    barrel: { mass: 25, shape: () => new CANNON.Cylinder(0.45, 0.45, 1.2, 12), geo: new THREE.CylinderGeometry(0.45, 0.45, 1.2, 12), mat: new THREE.MeshStandardMaterial({ color: 0x2f7de1, metalness: 0.4, roughness: 0.4 }), hy: 0.6 },
+    crate: { mass: 12, shape: () => new CANNON.Box(V3(0.6, 0.6, 0.6)), geo: new THREE.BoxGeometry(1.2, 1.2, 1.2), mat: new THREE.MeshStandardMaterial({ map: wood }), hy: 0.6 },
+    pin: { mass: 4, shape: () => new CANNON.Cylinder(0.12, 0.2, 1.3, 10), geo: new THREE.CylinderGeometry(0.12, 0.2, 1.3, 10), mat: new THREE.MeshStandardMaterial({ color: 0xf5f5f5, roughness: 0.3 }), hy: 0.65 },
+  };
+})();
+function addProp(kind, x, z, level = 0) {
+  const k = propKinds[kind];
+  const body = new CANNON.Body({ mass: k.mass, material: matProp, position: V3(x, k.hy + level * k.hy * 2, z) });
+  body.addShape(k.shape());
+  body.allowSleep = true; body.sleepSpeedLimit = 0.3; body.sleepTimeLimit = 0.6;
+  body.linearDamping = 0.05; body.angularDamping = 0.1;
+  world.addBody(body); body.sleep();
+  const mesh = new THREE.Mesh(k.geo, k.mat); mesh.castShadow = true; scene.add(mesh);
+  const p = { body, mesh, kind, init: body.position.clone(), initQ: body.quaternion.clone(), hit: false };
+  body.prop = p; props.push(p);
+}
+for (let i = 0; i < 10; i++) addProp('cone', 24 + (i % 2) * 4, -20 + i * 8);           // slalom east of the start
+for (let i = 0; i < 6; i++) addProp('cone', i % 2 ? 7 : -7, 60 + Math.floor(i / 2) * 8); // starter kicker landing
+for (let i = 0; i < 8; i++) addProp('barrel', 60 + i * 1.0, 40);                        // barrel wall
+for (const [px, pz] of [[-30, -100], [150, -40]]) {                                     // crate pyramids
+  for (let lv = 0; lv < 4; lv++) for (let i = 0; i < 4 - lv; i++) addProp('crate', px + (i - (3 - lv) / 2) * 1.22, pz, lv);
+}
+for (let lv = 0; lv < 2; lv++) for (let i = 0; i < 6; i++) addProp('crate', 94 + i * 1.22, 24, lv); // crate wall after the mega landing
+for (let row = 0; row < 4; row++) for (let j = 0; j <= row; j++) addProp('pin', -60 + (j - row / 2) * 1.1, 118 + row * 1.1); // bowling
+const pins = props.filter(p => p.kind === 'pin');
+function resetProps() {
+  for (const p of props) {
+    p.body.position.copy(p.init); p.body.quaternion.copy(p.initQ);
+    p.body.velocity.setZero(); p.body.angularVelocity.setZero(); p.body.sleep(); p.hit = false;
+  }
+}
+function syncProps() { for (const p of props) { p.mesh.position.copy(p.body.position); p.mesh.quaternion.copy(p.body.quaternion); } }
+
 // ================= cars (garage) =================
 // stats: max = top speed (m/s), accel, grip (lateral), steer, air = in-air rotation speed multiplier,
 // drain = nitro drain %/s, boostAccel, drift = drift points multiplier
@@ -364,7 +477,40 @@ function persist() {
 }
 let C = CARS.find(c => c.id === save.sel) || CARS[0];
 
-const car = new THREE.Group(); scene.add(car);
+// `car` follows the physics body (its origin is the centre of mass); `carBody` holds the model, offset so its
+// origin is where the tyres touch the ground at rest.
+const car = new THREE.Group(), carBody = new THREE.Group(); car.add(carBody); scene.add(car);
+let chassis, vehicle, comH = 0.7, wheelR = 0.45, pivots = [];
+
+// Raycast vehicle: a rigid box body with one suspension ray per wheel (springs, dampers, tyre grip)
+function makeVehicle(spec) {
+  const old = chassis;
+  if (vehicle) vehicle.removeFromWorld(world);
+  const r = spec.wheelR, [bw, bh, bl] = spec.body;
+  const stiff = spec.cage ? 30 : 42, rest = spec.cage ? 0.45 : 0.35;
+  comH = r + rest - G / (4 * stiff);              // ride height of the centre of mass at rest
+  const bot = r + 0.05, top = bot + bh + (spec.cabin ? spec.cabin[1] : spec.cage ? 1.1 : 0);
+  chassis = new CANNON.Body({ mass: 150, material: matCar });
+  // rounded underside: spheres at the lower corners slide over seams and terrain instead of catching on
+  // edges; a box above them is the upper body (for walls, roofs and rollovers)
+  const rs = 0.35, by0 = bot + rs - comH;
+  chassis.addShape(new CANNON.Box(V3(bw / 2, (top - bot - rs) / 2, bl / 2)), V3(0, (top + bot + rs) / 2 - comH, 0));
+  for (const sx of [-1, 1]) for (const sz of [-1, 0, 1]) chassis.addShape(new CANNON.Sphere(rs), V3(sx * (bw / 2 - rs), by0, sz * (bl / 2 - rs)));
+  chassis.angularDamping = 0.25; chassis.linearDamping = 0.01; chassis.allowSleep = false;
+  if (old) { chassis.position.copy(old.position); chassis.quaternion.copy(old.quaternion); chassis.velocity.copy(old.velocity); }
+  else chassis.position.set(0, comH + 0.3, 0);
+  vehicle = new CANNON.RaycastVehicle({ chassisBody: chassis, indexRightAxis: 0, indexUpAxis: 1, indexForwardAxis: 2 });
+  for (const [sx, sz] of [[1, 1], [-1, 1], [1, -1], [-1, -1]]) {
+    vehicle.addWheel({
+      radius: r, directionLocal: V3(0, -1, 0), axleLocal: V3(-1, 0, 0), chassisConnectionPointLocal: V3(sx * spec.track, 0, sz * spec.base),
+      suspensionStiffness: stiff, suspensionRestLength: rest, maxSuspensionTravel: 0.3, maxSuspensionForce: 1e5,
+      dampingRelaxation: 2.3, dampingCompression: 4.4, frictionSlip: spec.grip * 0.35, rollInfluence: 0.01,
+      customSlidingRotationalSpeed: -30, useCustomSlidingRotationalSpeed: true,
+    });
+  }
+  vehicle.addToWorld(world);
+  chassis.addEventListener('collide', e => onChassisCollide(e));
+}
 const dark = new THREE.MeshStandardMaterial({ color: 0x1b1f2a, metalness: 0.2, roughness: 0.3 });
 const tyre = new THREE.MeshStandardMaterial({ color: 0x151515, roughness: 0.9 });
 const rim = new THREE.MeshStandardMaterial({ color: 0xcccccc, metalness: 0.8, roughness: 0.3 });
@@ -374,10 +520,12 @@ let paint, wheels = [], frontPivots = [], flame;
 const carLocal = { exhaust: new THREE.Vector3(), rear: [new THREE.Vector3(), new THREE.Vector3()] };
 
 function buildCar(spec) {
-  car.clear(); wheels = []; frontPivots = [];
+  makeVehicle(spec);
+  carBody.clear(); wheels = []; frontPivots = []; pivots = []; wheelR = spec.wheelR;
+  carBody.position.y = -comH;
   paint = new THREE.MeshStandardMaterial({ color: spec.color, metalness: 0.45, roughness: 0.32 });
   const stripeMat = new THREE.MeshStandardMaterial({ color: spec.stripe, metalness: 0.3, roughness: 0.4 });
-  const part = (geo, mat, x, y, z) => { const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z); m.castShadow = true; car.add(m); return m; };
+  const part = (geo, mat, x, y, z) => { const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z); m.castShadow = true; carBody.add(m); return m; };
   const r = spec.wheelR, [bw, bh, bl] = spec.body;
   const by = r + 0.05 + bh / 2, top = by + bh / 2;
   part(new THREE.BoxGeometry(bw, bh, bl), paint, 0, by, 0);
@@ -407,12 +555,12 @@ function buildCar(spec) {
   const wGeo = new THREE.CylinderGeometry(r, r, ww, 18); wGeo.rotateZ(Math.PI / 2);
   const rGeo = new THREE.CylinderGeometry(r * 0.55, r * 0.55, ww + 0.02, 8); rGeo.rotateZ(Math.PI / 2);
   for (const [sx, sz] of [[1, 1], [-1, 1], [1, -1], [-1, -1]]) {
-    const pivot = new THREE.Group(); pivot.position.set(sx * spec.track, r, sz * spec.base); car.add(pivot);
+    const pivot = new THREE.Group(); pivot.position.set(sx * spec.track, r, sz * spec.base); carBody.add(pivot); pivots.push(pivot);
     const w = new THREE.Mesh(wGeo, tyre); w.castShadow = true; w.add(new THREE.Mesh(rGeo, rim));
     pivot.add(w); wheels.push(w); if (sz > 0) frontPivots.push(pivot);
   }
   // nitro flame: additive orange outer cone + hot cyan core, scaled backward from the exhaust
-  flame = new THREE.Group(); flame.position.set(0, by, -bl / 2 - 0.05); car.add(flame);
+  flame = new THREE.Group(); flame.position.set(0, by, -bl / 2 - 0.05); carBody.add(flame);
   for (const [fr, len, color, op] of [[0.5, 2.8, 0xff7a1a, 0.75], [0.26, 1.8, 0x9ff3ff, 0.95]]) {
     const g = new THREE.ConeGeometry(fr, len, 14); g.rotateX(-Math.PI / 2); g.translate(0, 0, -len / 2);
     flame.add(new THREE.Mesh(g, new THREE.MeshBasicMaterial({ color, transparent: true, opacity: op, blending: THREE.AdditiveBlending, depthWrite: false })));
@@ -547,6 +695,14 @@ const sfx = (() => {
     ring() { tone(1047, 0.18, 'sine', 0.22); tone(1568, 0.35, 'sine', 0.22, 0, 0.08); },
     challenge() { [523, 659, 784, 1047, 1568].forEach((f, i) => tone(f, i === 4 ? 0.6 : 0.16, 'square', 0.09, 0, i * 0.09)); },
     beep(hi) { tone(hi ? 1320 : 880, hi ? 0.6 : 0.12, 'square', 0.1); },
+    clank(kind, impact) {
+      const v = Math.min(1, impact / 12);
+      if (kind === 'crate') { noise(0.18, 700, 0.05 + 0.25 * v); tone(140, 0.15, 'square', 0.08 * v + 0.01, 70); }
+      else if (kind === 'barrel') { tone(180, 0.35, 'triangle', 0.05 + 0.25 * v, 120); noise(0.1, 2000, 0.1 * v + 0.01, 'bandpass'); }
+      else if (kind === 'pin') { tone(900 + Math.random() * 300, 0.12, 'triangle', 0.05 + 0.2 * v, 500); noise(0.06, 3000, 0.1, 'highpass'); }
+      else tone(500, 0.1, 'square', 0.03 + 0.08 * v, 300);
+    },
+    loop() { [392, 523, 659, 784, 1047].forEach((f, i) => tone(f, 0.2, 'sawtooth', 0.1, 0, i * 0.06)); },
     toggleMute() { muted = !muted; if (master) master.gain.value = muted ? 0 : 0.55; return muted; },
   };
 })();
@@ -556,7 +712,8 @@ const S = {
   pos: new THREE.Vector3(), vel: new THREE.Vector3(), yaw: 0, q: new THREE.Quaternion(),
   onGround: true, w: new THREE.Vector3(), air: 0, rot: { p: 0, y: 0, r: 0 },
   crashT: 0, boost: 100, padT: 0, steerVis: 0, fs: 0, boosting: false,
-  drift: 0, driftIdle: 0,
+  drift: 0, driftIdle: 0, lastVel: new THREE.Vector3(), airT: 0, stuckT: 0, lastFeature: null, loopTop: false,
+  loop: { on: false, th: 0, prev: 0, t: 0 },
 };
 const game = { state: 'title', mode: 'timed', time: 120, score: 0, mult: 1, multT: 0, best: +(store.get('stuntBest') || 0) };
 
@@ -591,12 +748,19 @@ function groundQuat(n, yaw, out) {
   _m.makeBasis(_gx, n, _gf); return out.setFromRotationMatrix(_m);
 }
 
+// put the car back on its wheels, standing still, aligned with the ground under it
 function respawn(atStart) {
-  if (atStart) { S.pos.set(0, 0, 0); S.yaw = 0; }
-  else if (Math.hypot(S.vel.x, S.vel.z) > 1) S.yaw = Math.atan2(S.vel.x, S.vel.z);
-  S.pos.y = heightAt(S.pos.x, S.pos.z);
-  S.vel.set(0, 0, 0); S.w.set(0, 0, 0); S.onGround = true; S.crashT = 0; S.fs = 0;
-  groundQuat(normalAt(S.pos.x, S.pos.z, _n), S.yaw, S.q);
+  let x = 0, z = 0, yaw = 0;
+  if (!atStart) {
+    const p = chassis.position, v = chassis.velocity, f = chassis.quaternion.vmult(FWD);
+    x = Math.max(-ARENA + 4, Math.min(ARENA - 4, p.x)); z = Math.max(-ARENA + 4, Math.min(ARENA - 4, p.z));
+    yaw = Math.hypot(v.x, v.z) > 1 ? Math.atan2(v.x, v.z) : Math.atan2(f.x, f.z);
+  }
+  chassis.position.set(x, heightAt(x, z) + comH + 0.4, z);
+  chassis.velocity.setZero(); chassis.angularVelocity.setZero();
+  groundQuat(normalAt(x, z, _n), yaw, _q); chassis.quaternion.set(_q.x, _q.y, _q.z, _q.w);
+  S.onGround = true; S.crashT = 0; S.fs = 0; S.airT = 0; S.stuckT = 0; S.loopTop = false; S.loop.on = false; S.yaw = yaw;
+  syncState();
 }
 
 // ================= scoring / UI =================
@@ -623,7 +787,33 @@ const challenges = [
   { id: 'speed', text: 'Hit 230 km/h', pts: 800 },
   { id: 'combo', text: 'Reach a x3 combo', pts: 2000 },
   { id: 'rings', text: () => `Fly through all rings (${ringsGot}/${rings.length})`, pts: 4000 },
+  { id: 'loop', text: 'Drive the loop', pts: 2500 },
+  { id: 'smash', text: () => `Smash 25 props (${Math.min(25, propsSmashed)}/25)`, pts: 1500 },
+  { id: 'strike', text: 'Bowling strike: all 10 pins', pts: 2000 },
 ];
+
+// ---- smashing props ----
+let propsSmashed = 0, smashN = 0, smashPts = 0, smashT = 0, lastClank = 0;
+function hitProp(p, impact) {
+  const now = performance.now();
+  if (impact > 2 && now - lastClank > 60) { sfx.clank(p.kind, impact); lastClank = now; }
+  if (p.hit || impact < 1.5 || game.state !== 'play' || S.crashT > 0) return;
+  p.hit = true; propsSmashed++;
+  smashN++; smashPts += 50 * game.mult; smashT = 0.5;
+  if (propsSmashed >= 25) complete('smash');
+  renderChallenges();
+}
+function flushSmash() {
+  addScore(smashPts);
+  pop(`SMASH${smashN > 1 ? ' x' + smashN : ''}  +${Math.round(smashPts)}`, '#ffa24d', 26);
+  S.boost = Math.min(100, S.boost + smashN * 3);
+  smashN = 0; smashPts = 0;
+}
+function checkStrike() {
+  if (!pins.some(p => p.hit)) return;
+  const down = pins.every(p => p.body.quaternion.vmult(UP).y < 0.6 || p.body.position.distanceTo(p.init) > 1.5);
+  if (down) complete('strike');
+}
 const chText = c => typeof c.text === 'function' ? c.text() : c.text;
 function renderChallenges() {
   const n = challenges.filter(c => c.done).length;
@@ -642,17 +832,18 @@ function complete(id) {
 function resetChallenges() {
   for (const c of challenges) c.done = false;
   for (const r of rings) { r.done = false; r.mesh.visible = true; }
+  resetProps(); propsSmashed = 0; smashN = 0; smashPts = 0; smashT = 0;
   ringsGot = 0; renderChallenges();
 }
 function checkRings(px, py, pz) {
   if (S.crashT > 0 || game.state !== 'play') return;
   for (const r of rings) {
     if (r.done) continue;
-    const a = (px - r.c.x) * r.n.x + (py + 0.8 - r.c.y) * r.n.y + (pz - r.c.z) * r.n.z;
-    const b = (S.pos.x - r.c.x) * r.n.x + (S.pos.y + 0.8 - r.c.y) * r.n.y + (S.pos.z - r.c.z) * r.n.z;
+    const a = (px - r.c.x) * r.n.x + (py - r.c.y) * r.n.y + (pz - r.c.z) * r.n.z;
+    const b = (S.pos.x - r.c.x) * r.n.x + (S.pos.y - r.c.y) * r.n.y + (S.pos.z - r.c.z) * r.n.z;
     if ((a < 0) === (b < 0)) continue;
     const t = a / (a - b);
-    const ix = px + (S.pos.x - px) * t - r.c.x, iy = py + (S.pos.y - py) * t + 0.8 - r.c.y, iz = pz + (S.pos.z - pz) * t - r.c.z;
+    const ix = px + (S.pos.x - px) * t - r.c.x, iy = py + (S.pos.y - py) * t - r.c.y, iz = pz + (S.pos.z - pz) * t - r.c.z;
     if (Math.hypot(ix, iy, iz) > r.R) continue;
     r.done = true; r.mesh.visible = false; ringsGot++;
     const pts = 500 * game.mult; addScore(pts);
@@ -675,18 +866,16 @@ function bankDrift() {
   S.drift = 0; S.driftIdle = 0;
 }
 
-function land(h) {
-  normalAt(S.pos.x, S.pos.z, _n);
-  const up = _v.set(0, 1, 0).applyQuaternion(S.q), d = up.dot(_n);
-  const impact = Math.max(0, -S.vel.dot(_n));
-  S.pos.y = h;
-  if (d < 0.5) return crash();
+function land() {
   S.onGround = true;
+  // ground normal = average of the wheels' contact normals
+  const n = _n.set(0, 0, 0);
+  for (const w of vehicle.wheelInfos) if (w.isInContact) n.add(w.raycastResult.hitNormalWorld);
+  if (n.lengthSq() < 1e-6) n.set(0, 1, 0); else n.normalize();
+  const upW = chassis.quaternion.vmult(UP), d = upW.x * n.x + upW.y * n.y + upW.z * n.z;
+  const impact = Math.max(0, -(S.lastVel.x * n.x + S.lastVel.y * n.y + S.lastVel.z * n.z));
   sfx.land(impact);
-  if (impact > 6) burst(Math.min(24, impact * 1.2), S.pos.x, h + 0.3, S.pos.z, impact * 0.4, 1.4, 0.9, 0.82);
-  const vn = S.vel.dot(_n); if (vn < 0) S.vel.addScaledVector(_n, -vn);
-  const f = _v.set(0, 0, 1).applyQuaternion(S.q); f.addScaledVector(_n, -f.dot(_n));
-  S.yaw = Math.atan2(f.x, f.z);
+  if (impact > 6) burst(Math.min(24, impact * 1.2), S.pos.x, S.pos.y - comH + 0.3, S.pos.z, impact * 0.4, 1.4, 0.9, 0.82);
 
   const TAU = Math.PI * 2;
   const flips = Math.floor((Math.abs(S.rot.p) + 0.7) / TAU);
@@ -717,151 +906,221 @@ function land(h) {
   if (game.mult >= 3) complete('combo');
 }
 
+// Crashing hands the car over to the physics engine: it tumbles for real, then respawns upright.
 function crash() {
+  if (S.crashT > 0) return;
   pop('WRECKED!', '#ff4d4d', 54);
   sfx.crash();
-  burst(30, S.pos.x, S.pos.y + 0.5, S.pos.z, 8, 2.2, 1.8, 0.35);
+  burst(30, S.pos.x, S.pos.y, S.pos.z, 8, 2.2, 1.8, 0.35);
   if (game.mult > 1) pop('combo lost', '#ff9b9b', 20);
   game.mult = 1; game.multT = 0; S.drift = 0;
-  S.crashT = 1.8; S.onGround = false;
-  S.vel.y = 7; S.vel.x *= 0.6; S.vel.z *= 0.6;
-  S.w.set((Math.random() - .5) * 14, (Math.random() - .5) * 6, (Math.random() - .5) * 14);
-  S.pos.y += 0.8;
+  S.crashT = 2.2; S.onGround = false; S.loopTop = false;
+  chassis.angularVelocity.vadd(V3((Math.random() - .5) * 6, (Math.random() - .5) * 3, (Math.random() - .5) * 6), chassis.angularVelocity);
 }
 
-function boundary() {
-  const L = ARENA - 2.5;
-  if (S.pos.x > L) { S.pos.x = L; S.vel.x = -Math.abs(S.vel.x) * 0.4; }
-  if (S.pos.x < -L) { S.pos.x = -L; S.vel.x = Math.abs(S.vel.x) * 0.4; }
-  if (S.pos.z > L) { S.pos.z = L; S.vel.z = -Math.abs(S.vel.z) * 0.4; }
-  if (S.pos.z < -L) { S.pos.z = -L; S.vel.z = Math.abs(S.vel.z) * 0.4; }
+// chassis touched something solid
+const _cn = new CANNON.Vec3();
+function onChassisCollide(e) {
+  const other = e.body, c = e.contact;
+  const impact = Math.abs(c.getImpactVelocityAlongNormal());
+  if (other.prop) { hitProp(other.prop, impact); return; }
+  if (S.crashT > 0 || game.state !== 'play') return;
+  if (c.bi === chassis) c.ni.negate(_cn); else _cn.copy(c.ni);   // normal pointing from the obstacle toward the car
+  const upW = chassis.quaternion.vmult(UP), fwd = chassis.quaternion.vmult(FWD);
+  const upDot = upW.dot(_cn);
+  if (upDot < 0.35 && wheelContacts() < 2 && impact > 2.5) return crash();       // roof / side hit the ground
+  if (impact > 22 && Math.abs(fwd.dot(_cn)) > 0.6) return crash();               // head-on into a wall
+  if (impact > 5 && upDot < 0.7) { sfx.bonk(); if (impact > 10) pop('BONK', '#ffb3b3', 22); }
+}
+
+function wheelContacts() { let n = 0; for (const w of vehicle.wheelInfos) if (w.isInContact) n++; return n; }
+function groundFeature() {
+  for (const w of vehicle.wheelInfos) if (w.isInContact && w.raycastResult.body && w.raycastResult.body.feature) return w.raycastResult.body.feature;
+  return null;
+}
+function syncState() {
+  S.pos.copy(chassis.position); S.vel.copy(chassis.velocity); S.q.copy(chassis.quaternion);
+  const f = chassis.quaternion.vmult(FWD);
+  if (S.onGround && Math.abs(f.y) < 0.9) S.yaw = Math.atan2(f.x, f.z);
+}
+
+function takeoff() {
+  S.onGround = false; S.air = S.airT; S.rot = { p: 0, y: 0, r: 0 };
+  S.takeoff = S.lastFeature; S.vert = false; S.autoSpin = 0; S.lipY = chassis.position.y;
+  const v = chassis.velocity, hp = F.halfpipe;
+  if (S.takeoff === hp && v.y > 3) {
+    // vert launch: across-the-pipe speed becomes pure vertical speed, the car stands upright with its
+    // roof facing the pipe and is put back over the wall, so it falls back in instead of off the back
+    const ax = hp.s, az = hp.c, p = chassis.position;
+    const d = (p.x - hp.x) * ax + (p.z - hp.z) * az - HP_HALF, side = Math.sign(d) || 1;
+    const shift = side * (HP_HALF - 0.9) - d;
+    p.x += ax * shift; p.z += az * shift;
+    const vc = v.x * ax + v.z * az;
+    v.x -= ax * vc; v.z -= az * vc; v.y = Math.hypot(v.y, vc);
+    const upv = _n.set(-ax * side, 0, -az * side);
+    const fwd = _v.set(v.x, v.y, v.z).normalize();
+    _gx.crossVectors(upv, fwd).normalize(); fwd.crossVectors(_gx, upv);
+    _q.setFromRotationMatrix(_m.makeBasis(_gx, upv, fwd));
+    chassis.quaternion.set(_q.x, _q.y, _q.z, _q.w); chassis.angularVelocity.setZero();
+    S.vert = true; S.autoRate = Math.PI / Math.max(0.4, 1.5 * v.y / G);
+    pop('VERT!', '#9ef0ff', 24);
+  }
+  if (v.y > 4) sfx.air();
+  if (S.drift > 0) bankDrift();
+}
+
+// in the air: steer the car's spin directly (arcade air control on top of real physics)
+const _wl = new CANNON.Vec3(), _qi = new CANNON.Quaternion(), _qa = new CANNON.Quaternion();
+function airControl(dt, pitchIn, yawIn, rollIn) {
+  const q = chassis.quaternion;
+  q.conjugate(_qi); _qi.vmult(chassis.angularVelocity, _wl);
+  const tgt = { x: pitchIn * 5.5 * C.air, y: yawIn * 5 * C.air, z: rollIn * 6 * C.air };
+  for (const k of ['x', 'y', 'z']) _wl[k] += (tgt[k] - _wl[k]) * Math.min(1, (tgt[k] ? 7 : 1.5) * dt);
+  q.vmult(_wl, chassis.angularVelocity);
+  S.rot.p += _wl.x * dt; S.rot.y += _wl.y * dt; S.rot.r += _wl.z * dt;
+  if (S.vert && S.autoSpin < Math.PI) {
+    const a = Math.min(Math.PI - S.autoSpin, S.autoRate * dt);
+    S.autoSpin += a; _qa.setFromAxisAngle(UP, a); q.mult(_qa, q); q.normalize();
+  }
+  if (S.vert && chassis.position.y - S.lipY > 10) complete('vert');
+  if (S.boosting) chassis.applyForce(q.vmult(FWD).scale(45 * chassis.mass));
+}
+
+// Progressive bump stops: cannon's springs stop pushing harder once fully compressed, so in the loop and in
+// hill dips (several g) the chassis would drop onto the surface. Past full compression, push back hard.
+const BUMP_K = 600, BUMP_C = 8;
+function bumpStops() {
+  for (const w of vehicle.wheelInfos) {
+    if (!w.isInContact) continue;
+    const pen = (w.suspensionRestLength - w.maxSuspensionTravel) - (w.raycastResult.distance - w.radius);
+    if (pen <= 0) continue;
+    const n = w.raycastResult.hitNormalWorld;
+    const closing = Math.max(0, -chassis.velocity.dot(n));
+    const f = chassis.mass * Math.min(400, BUMP_K * pen + BUMP_C * closing);
+    chassis.applyForce(n.scale(f), chassis.quaternion.vmult(w.chassisConnectionPointLocal));
+  }
+}
+
+// Loop assist: the loop shifts LOOP.shift metres sideways over one turn so the exit clears the entry.
+// While riding it, carry the car sideways along with the track (and ease off side grip so it doesn't fight).
+function loopAssist(dt, contacts) {
+  const p = chassis.position, v = chassis.velocity, L = S.loop;
+  const th = Math.atan2(p.z - LOOP.z, LOOP.R - p.y);    // angle around the loop, 0 at the bottom
+  if (!L.on) {
+    if (contacts > 0 && Math.abs(p.z - LOOP.z) < 3 && p.y < comH + 1.2 && Math.abs(p.x - LOOP.x) < LOOP.w / 2 + 0.5 && v.z > 5) {
+      L.on = true; L.th = th; L.prev = th; L.t = 0;
+    }
+    return;
+  }
+  let d = th - L.prev; if (d > Math.PI) d -= 2 * Math.PI; if (d < -Math.PI) d += 2 * Math.PI;
+  L.th += d; L.prev = th; L.t += dt;
+  const frac = Math.max(0, Math.min(1, L.th / (2 * Math.PI)));
+  const sp = Math.hypot(v.y, v.z);
+  v.x = (frac > 0 && frac < 1 ? sp * LOOP.shift / (2 * Math.PI * LOOP.R) : 0) + (LOOP.x + LOOP.shift * frac - p.x) * 4;
+  for (const w of vehicle.wheelInfos) w.frictionSlip = Math.min(w.frictionSlip, 1.2);
+  if ((L.th > 2 * Math.PI - 0.3 && p.y < comH + 1.5) || L.t > 5 || L.th < -0.6) L.on = false;
 }
 
 // ================= physics step =================
+let pinCheck = 0;
 function step(dt) {
   const active = game.state === 'play';
   const K = c => active && keys[c];
   const up = K('KeyW') || K('ArrowUp'), down = K('KeyS') || K('ArrowDown');
   const left = K('KeyA') || K('ArrowLeft'), right = K('KeyD') || K('ArrowRight');
   const hb = K('Space');
-  S.throttle = up; S.hb = hb; S.braking = down && S.fs > 8 && S.onGround; S.latSpeed = 0;
+  S.throttle = up; S.hb = hb; S.latSpeed = 0;
   if (S.boost <= 0) S.boostLock = true;          // empty tank: wait for a little refill so it doesn't sputter
   if (S.boost > 12) S.boostLock = false;
   S.boosting = (K('ShiftLeft') || K('ShiftRight')) && !S.boostLock && S.crashT <= 0;
   if (S.boosting) S.boost = Math.max(0, S.boost - C.drain * dt);
   else S.boost = Math.min(100, S.boost + BOOST_REGEN * dt);
   S.padT -= dt;
+  if (smashT > 0 && (smashT -= dt) <= 0) flushSmash();
 
-  // --- crashed: tumble ---
+  const q = chassis.quaternion, v = chassis.velocity;
+  const fwd = q.vmult(FWD), rightW = q.vmult(RIGHT);
+  const contacts = wheelContacts();
+  const fs = v.dot(fwd); S.fs = fs;
+  const ctl = S.crashT <= 0;
+  const steer = ctl ? (left ? 1 : 0) - (right ? 1 : 0) : 0;
+  S.steerVis += (steer - S.steerVis) * Math.min(1, 10 * dt);
+  S.braking = ctl && down && fs > 8 && contacts > 0;
+
+  // steering and grip live on the wheels; the handbrake loosens the rear tyres
+  const steerAng = steer * C.steer * 0.22 / (1 + Math.abs(fs) / 10) * (hb ? 1.4 : 1);
+  vehicle.setSteeringValue(steerAng, 0); vehicle.setSteeringValue(steerAng, 1);
+  const slip = C.grip * 0.35;
+  vehicle.wheelInfos[0].frictionSlip = vehicle.wheelInfos[1].frictionSlip = slip;
+  vehicle.wheelInfos[2].frictionSlip = vehicle.wheelInfos[3].frictionSlip = hb ? slip * 0.3 : slip;
+
   if (S.crashT > 0) {
     S.crashT -= dt;
-    S.vel.y -= G * dt; S.pos.addScaledVector(S.vel, dt); boundary();
-    const h = heightAt(S.pos.x, S.pos.z);
-    if (S.pos.y < h + 0.8) { S.pos.y = h + 0.8; S.vel.y = Math.abs(S.vel.y) * 0.35; S.vel.x *= 0.85; S.vel.z *= 0.85; S.w.multiplyScalar(0.8); }
-    _e.set(S.w.x * dt, S.w.y * dt, S.w.z * dt); S.q.multiply(_q.setFromEuler(_e));
     if (S.crashT <= 0) respawn(false);
-    return;
-  }
-
-  const prevX = S.pos.x, prevY = S.pos.y, prevZ = S.pos.z;
-  const steer = (left ? 1 : 0) - (right ? 1 : 0);
-  S.steerVis += (steer - S.steerVis) * Math.min(1, 10 * dt);
-
-  if (S.onGround) {
-    normalAt(S.pos.x, S.pos.z, _n, S.vel.x, S.vel.z);
-    S.vel.y -= G * dt;
-    S.vel.addScaledVector(_n, -S.vel.dot(_n));
-    _f.set(Math.sin(S.yaw), 0, Math.cos(S.yaw)); _f.addScaledVector(_n, -_f.dot(_n));
-    // on near-vertical walls the projected heading can vanish: point the car up the slope instead
-    if (_f.lengthSq() < 0.04) _f.set(0, 1, 0).addScaledVector(_n, -_n.y).multiplyScalar(Math.sign(S.vel.y || 1));
-    _f.normalize();
-    let fs = S.vel.dot(_f);
-    _lat.copy(S.vel).addScaledVector(_f, -fs);
-
-    if (up) { if (fs < C.max) fs += (fs < 0 ? 45 : C.accel) * dt; }
-    else if (down) { if (fs > 0.5) fs -= 45 * dt; else if (fs > -14) fs -= 16 * dt; }
-    else fs -= Math.sign(fs) * Math.min(Math.abs(fs), 3 * dt);
-    if (S.boosting) fs += C.boostAccel * dt;
-    // boost pads
+  } else if (contacts > 0) {
+    let acc;
+    if (up) acc = fs < C.max ? (fs < 0 ? 45 : C.accel) : 0;
+    else if (down) acc = fs > 0.5 ? -40 : (fs > -14 ? -16 : 0);
+    else acc = -Math.sign(fs) * Math.min(3, Math.abs(fs) / dt);
+    if (hb) acc -= Math.sign(fs) * Math.min(5, Math.abs(fs) / dt);
+    if (S.boosting) acc += C.boostAccel;
     for (const p of pads) {
       const dx = S.pos.x - p.x, dz = S.pos.z - p.z;
       if (Math.abs(dx * p.s + dz * p.c) < 3.5 && Math.abs(dx * p.c - dz * p.s) < 2.5) {
         if (S.padT < 0.5) { pop('BOOST PAD!', '#19d3ff', 22); sfx.pad(); }
-        S.padT = 1.5; fs = Math.max(fs, 60); S.boost = Math.min(100, S.boost + 40 * dt);
+        S.padT = 1.5; S.boost = Math.min(100, S.boost + 40 * dt);
+        if (fs < 60) v.vadd(fwd.scale(60 - fs), v);
       }
     }
     const cap = (S.boosting || S.padT > 0) ? C.max + 34 : C.max;
-    if (fs > cap) fs = Math.max(cap, fs - 16 * dt);
-    if (hb) fs -= Math.sign(fs) * Math.min(Math.abs(fs), 5 * dt);
-    _lat.multiplyScalar(Math.exp(-(hb ? C.grip * 0.12 : C.grip) * dt));
-    S.vel.copy(_f).multiplyScalar(fs).add(_lat);
-    S.fs = fs;
-    S.yaw += steer * ((hb ? C.steer * 1.35 : C.steer) / (1 + Math.abs(fs) / 45)) * Math.max(-1, Math.min(1, fs / 8)) * dt;
+    if (fs > cap) acc = Math.min(acc, -16);
+    chassis.applyForce(fwd.scale(chassis.mass * acc * Math.min(1, contacts / 2)));
 
     // drift scoring
-    const latSpeed = S.latSpeed = _lat.length();
-    if (latSpeed > 5 && Math.abs(fs) > 10) { S.drift += latSpeed * dt * 14 * C.drift; S.driftIdle = 0; }
+    const lat = S.latSpeed = Math.abs(v.dot(rightW));
+    if (contacts >= 2 && lat > 5 && Math.abs(fs) > 10) { S.drift += lat * dt * 14 * C.drift; S.driftIdle = 0; }
     else if (S.drift > 0 && (S.driftIdle += dt) > 0.5) bankDrift();
-
     if (game.multT > 0 && (game.multT -= dt) <= 0) game.mult = 1;
-  } else {
-    S.vel.y -= G * dt;
-    const tx = ((up ? 1 : 0) - (down ? 1 : 0)) * 5.5 * C.air, ty = steer * 5 * C.air, tz = ((K("KeyE") ? 1 : 0) - (K("KeyQ") ? 1 : 0)) * 6 * C.air;
-    const k = Math.min(1, 7 * dt);
-    S.w.x += (tx - S.w.x) * k; S.w.y += (ty - S.w.y) * k; S.w.z += (tz - S.w.z) * k;
-    _e.set(S.w.x * dt, S.w.y * dt, S.w.z * dt); S.q.multiply(_q.setFromEuler(_e));
-    S.rot.p += S.w.x * dt; S.rot.y += S.w.y * dt; S.rot.r += S.w.z * dt;
-    // half-pipe air: automatically turn the car 180° about its own up axis so it comes back down nose-first
-    if (S.vert && S.autoSpin < Math.PI) {
-      const a = Math.min(Math.PI - S.autoSpin, S.autoRate * dt);
-      S.autoSpin += a; _e.set(0, a, 0); S.q.multiply(_q.setFromEuler(_e));
-    }
-    if (S.vert && S.pos.y - S.lipY > 10) complete('vert');
-    S.air += dt;
-    if (S.boosting) S.vel.addScaledVector(_v.set(0, 0, 1).applyQuaternion(S.q), 45 * dt);
   }
+  if (!S.onGround && S.crashT <= 0) {
+    const pitchIn = (up ? 1 : 0) - (down ? 1 : 0), rollIn = (K('KeyE') ? 1 : 0) - (K('KeyQ') ? 1 : 0);
+    airControl(dt, pitchIn, steer, rollIn);
+  }
+  bumpStops();
+  if (S.crashT <= 0) loopAssist(dt, contacts); else S.loop.on = false;
 
-  S.pos.addScaledVector(S.vel, dt);
-  boundary();
-  checkRings(prevX, prevY, prevZ);
-  const h = heightAt(S.pos.x, S.pos.z);
+  // ---- simulate ----
+  const px = chassis.position.x, py = chassis.position.y, pz = chassis.position.z;
+  S.lastVel.copy(chassis.velocity);
+  world.step(dt);
+  syncState();
+  checkRings(px, py, pz);
 
-  if (S.onGround) {
-    if (h - S.pos.y > 1.0) { // drove into a wall face
-      S.pos.set(prevX, prevY, prevZ); S.vel.x *= -0.3; S.vel.z *= -0.3; S.vel.y = 0;
-      if (Math.abs(S.fs) > 6) sfx.bonk();
-      if (Math.abs(S.fs) > 15) pop('BONK', '#ffb3b3', 22);
-    } else if (S.pos.y - h > 0.35) { // launched!
-      S.onGround = false; S.air = 0; S.rot = { p: 0, y: 0, r: 0 }; S.w.set(0, 0, 0);
-      S.takeoff = featureAt(prevX, prevZ); S.vert = false; S.autoSpin = 0; S.lipY = prevY;
-      const hp = F.halfpipe;
-      if (S.takeoff === hp && S.vel.y > 3) {
-        // vert launch: turn the across-the-pipe speed into pure vertical speed (like a real vert ramp),
-        // stand the car upright with its roof facing the pipe, and keep it over the wall so it lands back in.
-        const ax = hp.s, az = hp.c;
-        const side = Math.sign((prevX - hp.x) * ax + (prevZ - hp.z) * az - HP_HALF);
-        const vc = S.vel.x * ax + S.vel.z * az;
-        S.vel.x -= ax * vc; S.vel.z -= az * vc;
-        S.vel.y = Math.hypot(S.vel.y, vc);
-        S.pos.x = prevX - ax * side * 0.35; S.pos.z = prevZ - az * side * 0.35; S.pos.y = Math.max(S.pos.y, prevY);
-        const upv = _n.set(-ax * side, 0, -az * side);
-        const fwd = _v.set(S.vel.x, S.vel.y, S.vel.z).normalize();
-        _gx.crossVectors(upv, fwd).normalize(); fwd.crossVectors(_gx, upv);
-        S.q.setFromRotationMatrix(_m.makeBasis(_gx, upv, fwd));
-        S.vert = true; S.autoRate = Math.PI / Math.max(0.4, 1.5 * S.vel.y / G);
-        pop('VERT!', '#9ef0ff', 24);
-      }
-      if (S.vel.y > 4) sfx.air();
-      if (S.drift > 0) bankDrift();
+  // ---- ground / air bookkeeping ----
+  const nc = wheelContacts();
+  if (S.crashT <= 0) {
+    if (S.onGround) {
+      if (nc === 0) { S.airT += dt; if (S.airT > 0.12) takeoff(); }
+      else { S.airT = 0; S.lastFeature = groundFeature(); }
     } else {
-      S.pos.y = h;
-      groundQuat(normalAt(S.pos.x, S.pos.z, _n, S.vel.x, S.vel.z), S.yaw, _q);
-      S.q.slerp(_q, 1 - Math.exp(-20 * dt));
+      S.air += dt;
+      if (nc >= 2) land();
     }
-  } else if (S.pos.y <= h) {
-    if (h - prevY > 1.0) { S.pos.x = prevX; S.pos.z = prevZ; S.vel.x *= -0.3; S.vel.z *= -0.3; }
-    else land(h);
+    // loop: remember being upside down at the top, award when back on the wheels below
+    const upY = chassis.quaternion.vmult(UP).y;
+    const inLoop = Math.abs(S.pos.z - LOOP.z) < LOOP.R + 3 && S.pos.x > LOOP.x - 5 && S.pos.x < LOOP.x + LOOP.shift + 5;
+    if (inLoop && upY < -0.5 && S.pos.y > LOOP.R * 1.4) S.loopTop = true;
+    if (S.loopTop && nc >= 2 && upY > 0.8 && S.pos.y < 3) {
+      S.loopTop = false; sfx.loop();
+      const pts = 2000 * game.mult; addScore(pts);
+      pop(`LOOP!  +${Math.round(pts).toLocaleString()}`, '#ff6fae', 36);
+      complete('loop');
+    }
+    // stuck on the roof or side, or fell out of the world: reset
+    if (active && nc < 2 && chassis.velocity.length() < 1.5) S.stuckT += dt; else S.stuckT = 0;
+    if (S.stuckT > 1.5 || S.pos.y < -10) { pop('RESET', '#ccc', 22); respawn(false); }
   }
+  if (++pinCheck % 30 === 0) checkStrike();
 }
 
 // ================= camera / render =================
@@ -924,20 +1183,23 @@ function updateCarVisual(dt) {
     while (smokeAcc >= 1) {
       smokeAcc--;
       for (const rp of carLocal.rear) {
-        _sw.copy(rp); car.localToWorld(_sw);
+        _sw.copy(rp); carBody.localToWorld(_sw);
         puff(_sw.x, _sw.y, _sw.z, S.vel.x * 0.15 + (Math.random() - .5) * 1.5, 0.5 + Math.random(), S.vel.z * 0.15 + (Math.random() - .5) * 1.5, 1.0, 1.2 + Math.random() * 0.8);
       }
     }
   } else smokeAcc = 0;
   updateSmoke(dt);
-  for (const w of wheels) w.rotation.x += S.fs * dt / 0.45;
-  for (const p of frontPivots) p.rotation.y = S.steerVis * 0.45;
+  for (const w of wheels) w.rotation.x += S.fs * dt / wheelR;
+  // suspension: each wheel sits where its spring currently is
+  vehicle.wheelInfos.forEach((wi, i) => { if (pivots[i]) pivots[i].position.y = comH - wi.suspensionLength; });
+  vehicle.wheelInfos.forEach((wi, i) => { if (i < 2 && pivots[i]) pivots[i].rotation.y = wi.steering; });
+  syncProps();
   flame.visible = (S.boosting || S.padT > 0) && S.crashT <= 0;
   if (flame.visible) {
     const big = S.boosting ? 1 : 0.65;
     flame.scale.set(big * (0.9 + Math.random() * 0.2), big * (0.9 + Math.random() * 0.2), big * (0.9 + Math.random() * 0.7));
     // fiery exhaust particles
-    _sw.copy(carLocal.exhaust); car.localToWorld(_sw);
+    _sw.copy(carLocal.exhaust); carBody.localToWorld(_sw);
     _fw.set(0, 0, 1).applyQuaternion(S.q);
     for (let i = 0; i < 3; i++) {
       puff(_sw.x, _sw.y, _sw.z,
@@ -994,7 +1256,7 @@ function showOverlay() {
       ${bankLine}${startLine}`;
   } else {
     o.innerHTML = `<h1>STUNT DRIVER</h1><div class="sub">Hit the ramps, pull off flips, land on your wheels. Chain tricks for combo multipliers.<br>
-      Complete challenges and fly through the golden rings for big bonuses. Your score from timed runs becomes credits to buy new cars.</div>
+      Smash props, drive the loop, complete challenges and fly through the golden rings for big bonuses. Your score from timed runs becomes credits to buy new cars.</div>
       ${keysHtml}${bankLine}${startLine}`;
   }
 }
@@ -1007,7 +1269,7 @@ const STATS = [
 ];
 function openGarage() {
   game.state = 'garage'; garageIdx = CARS.indexOf(C);
-  S.vel.set(0, 0, 0); S.fs = 0;
+  S.vel.set(0, 0, 0); S.fs = 0; chassis.velocity.setZero(); chassis.angularVelocity.setZero();
   showGarage();
 }
 function closeGarage() {
