@@ -482,6 +482,9 @@ let C = CARS.find(c => c.id === save.sel) || CARS[0];
 const car = new THREE.Group(), carBody = new THREE.Group(); car.add(carBody); scene.add(car);
 let chassis, vehicle, comH = 0.7, wheelR = 0.45, pivots = [];
 
+// Suspension damping, near-critical so the car settles after a bump instead of bouncing
+// (2.3 / 4.4 before was only about 35% of critical with these springs).
+const SUSP_REBOUND = 4.8, SUSP_BUMP = 6.0;
 // Raycast vehicle: a rigid box body with one suspension ray per wheel (springs, dampers, tyre grip)
 function makeVehicle(spec) {
   const old = chassis;
@@ -504,7 +507,7 @@ function makeVehicle(spec) {
     vehicle.addWheel({
       radius: r, directionLocal: V3(0, -1, 0), axleLocal: V3(-1, 0, 0), chassisConnectionPointLocal: V3(sx * spec.track, 0, sz * spec.base),
       suspensionStiffness: stiff, suspensionRestLength: rest, maxSuspensionTravel: 0.3, maxSuspensionForce: 1e5,
-      dampingRelaxation: 2.3, dampingCompression: 4.4, frictionSlip: spec.grip * 0.35, rollInfluence: 0.01,
+      dampingRelaxation: SUSP_REBOUND, dampingCompression: SUSP_BUMP, frictionSlip: spec.grip * 0.35, rollInfluence: 0.01,
       customSlidingRotationalSpeed: -30, useCustomSlidingRotationalSpeed: true,
     });
   }
@@ -971,11 +974,21 @@ function takeoff() {
 
 // in the air: steer the car's spin directly (arcade air control on top of real physics)
 const _wl = new CANNON.Vec3(), _qi = new CANNON.Quaternion(), _qa = new CANNON.Quaternion();
+// air control: no effect for the first AIR_DELAY s of airtime, full effect AIR_RAMP s later;
+// AIR_ACCEL = how fast (rad/s²) held keys spin the car up to its trick rotation speed
+const AIR_DELAY = 0.25, AIR_RAMP = 0.3, AIR_ACCEL = 18;
 function airControl(dt, pitchIn, yawIn, rollIn) {
   const q = chassis.quaternion;
   q.conjugate(_qi); _qi.vmult(chassis.angularVelocity, _wl);
+  // Authority builds up only after a moment in the air, so cresting a hill with throttle held (↑ is also
+  // "front flip") doesn't nose-dive the car. Held keys spin the car up with limited angular acceleration.
+  const auth = Math.max(0, Math.min(1, (S.air - AIR_DELAY) / AIR_RAMP));
   const tgt = { x: pitchIn * 5.5 * C.air, y: yawIn * 5 * C.air, z: rollIn * 6 * C.air };
-  for (const k of ['x', 'y', 'z']) _wl[k] += (tgt[k] - _wl[k]) * Math.min(1, (tgt[k] ? 7 : 1.5) * dt);
+  const maxStep = AIR_ACCEL * C.air * auth * dt;
+  for (const k of ['x', 'y', 'z']) {
+    if (tgt[k] && auth > 0) _wl[k] += Math.max(-maxStep, Math.min(maxStep, tgt[k] - _wl[k]));
+    else _wl[k] *= Math.exp(-0.8 * dt);          // let go: natural spin slowly dies down
+  }
   q.vmult(_wl, chassis.angularVelocity);
   S.rot.p += _wl.x * dt; S.rot.y += _wl.y * dt; S.rot.r += _wl.z * dt;
   if (S.vert && S.autoSpin < Math.PI) {
@@ -988,15 +1001,17 @@ function airControl(dt, pitchIn, yawIn, rollIn) {
 
 // Progressive bump stops: cannon's springs stop pushing harder once fully compressed, so in the loop and in
 // hill dips (several g) the chassis would drop onto the surface. Past full compression, push back hard.
-const BUMP_K = 600, BUMP_C = 8;
+const BUMP_K = 600, BUMP_C = 25;
 function bumpStops() {
   for (const w of vehicle.wheelInfos) {
     if (!w.isInContact) continue;
     const pen = (w.suspensionRestLength - w.maxSuspensionTravel) - (w.raycastResult.distance - w.radius);
     if (pen <= 0) continue;
     const n = w.raycastResult.hitNormalWorld;
-    const closing = Math.max(0, -chassis.velocity.dot(n));
-    const f = chassis.mass * Math.min(400, BUMP_K * pen + BUMP_C * closing);
+    // damped both ways: while the spring extends again (closing < 0) the push fades, so it doesn't catapult
+    const closing = -chassis.velocity.dot(n);
+    const f = chassis.mass * Math.max(0, Math.min(400, BUMP_K * pen + BUMP_C * closing));
+    if (f <= 0) continue;
     chassis.applyForce(n.scale(f), chassis.quaternion.vmult(w.chassisConnectionPointLocal));
   }
 }
